@@ -8,6 +8,8 @@ use bevy::prelude::*;
 use bevy::render::mesh::VertexAttributeValues;
 use bevy::render::render_asset::RenderAssetUsages;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+use bevy::render::settings::{InstanceFlags, RenderCreation, WgpuSettings};
+use bevy::render::RenderPlugin;
 use std::sync::{mpsc, Mutex};
 
 const JOY_RADIUS: f32 = 60.0;
@@ -75,7 +77,14 @@ struct TouchState {
 #[bevy_main]
 pub fn main() {
     App::new()
-        .add_plugins(DefaultPlugins)
+        .add_plugins(DefaultPlugins.set(RenderPlugin {
+            // Debug/validation layers crash on many Android Vulkan drivers
+            render_creation: RenderCreation::Automatic(WgpuSettings {
+                instance_flags: InstanceFlags::empty(),
+                ..default()
+            }),
+            ..default()
+        }))
         .init_resource::<MoveInput>()
         .init_resource::<Rig>()
         .init_resource::<TouchState>()
