@@ -7,10 +7,12 @@ use bevy::pbr::{NotShadowCaster, NotShadowReceiver};
 use bevy::prelude::*;
 use bevy::render::mesh::VertexAttributeValues;
 use bevy::render::render_asset::RenderAssetUsages;
-use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages};
 use bevy::render::settings::{InstanceFlags, RenderCreation, WgpuSettings};
 use bevy::render::RenderPlugin;
 use bevy::log::{BoxedLayer, LogPlugin};
+use bevy::core_pipeline::tonemapping::{DebandDither, Tonemapping};
+use bevy::render::camera::RenderTarget;
 use bevy::render::mesh::PrimitiveTopology;
 use bevy::render::view::NoFrustumCulling;
 use bevy::window::WindowResolution;
@@ -115,7 +117,23 @@ fn game_active(l: Res<LoginState>) -> bool {
 }
 
 #[derive(Resource)]
-struct AvatarRx(Mutex<mpsc::Receiver<Result<AvatarData, String>>>);
+struct AvatarRx(Mutex<mpsc::Receiver<Result<Avatar, String>>>);
+
+#[derive(Resource)]
+struct GameTarget(Handle<Image>);
+
+struct BodyColors {
+    head: [f32; 3],
+    torso: [f32; 3],
+    left_arm: [f32; 3],
+    right_arm: [f32; 3],
+    left_leg: [f32; 3],
+    right_leg: [f32; 3],
+}
+enum Avatar {
+    Model(AvatarData),
+    Colors(BodyColors),
+}
 
 struct Part {
     positions: Vec<[f32; 3]>,
@@ -189,7 +207,7 @@ pub fn main() {
         .add_systems(Startup, (setup_world, setup_ui, setup_login, setup_console))
         .add_systems(
             Update,
-            (key_buttons, update_login_text, fps_counter, console_button, update_console_ui),
+            (key_buttons, update_login_text, fps_counter, console_button, update_console_ui, fit_render_target),
         )
         .add_systems(
             Update,
@@ -269,6 +287,7 @@ fn setup_world(
             // repeat the texture: one tile every 4 units
             uv_transform: Affine2::from_scale(Vec2::splat(plate_size / 4.0)),
             perceptual_roughness: 0.9,
+            unlit: true,
             ..default()
         })),
         Transform::from_xyz(0.0, -0.5, 0.0),
@@ -292,7 +311,7 @@ fn setup_world(
             Transform::from_xyz(0.0, 0.2 + PLAYER_HALF_HEIGHT, 0.0),
             Visibility::default(),
         ))
-        .with_children(|p| spawn_noob_parts(p, &mut meshes, &mut materials));
+        .with_children(|p| spawn_noob_parts(p, &mut meshes, &mut materials, None));
 
     // Sun
     commands.spawn((
@@ -305,7 +324,43 @@ fn setup_world(
     ));
 
     // Camera
-    commands.spawn((Camera3d::default(), Msaa::Off, MainCam, Transform::from_xyz(0.0, 6.0, 12.0)));
+    // Render the 3D world into a smaller texture and stretch it over the screen.
+    // This is what really reduces the work on weak phone GPUs.
+    let mut target = Image::new_fill(
+        Extent3d { width: 960, height: 432, depth_or_array_layers: 1 },
+        TextureDimension::D2,
+        &[0, 0, 0, 255],
+        TextureFormat::Bgra8UnormSrgb,
+        RenderAssetUsages::default(),
+    );
+    target.texture_descriptor.usage =
+        TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::RENDER_ATTACHMENT;
+    let target = images.add(target);
+    commands.insert_resource(GameTarget(target.clone()));
+    commands.spawn((
+        Camera3d::default(),
+        Camera {
+            target: RenderTarget::Image(target.clone().into()),
+            order: -1,
+            ..default()
+        },
+        Tonemapping::None,
+        DebandDither::Disabled,
+        Msaa::Off,
+        MainCam,
+        Transform::from_xyz(0.0, 6.0, 12.0),
+    ));
+    commands.spawn((Camera2d, Msaa::Off)); // draws the UI
+    commands.spawn((
+        Node {
+            position_type: PositionType::Absolute,
+            width: Val::Percent(100.0),
+            height: Val::Percent(100.0),
+            ..default()
+        },
+        ImageNode::new(target),
+        GlobalZIndex(-10),
+    ));
 
     // Sky dome (gradient, unlit, follows the camera)
     commands.spawn((
@@ -566,9 +621,10 @@ fn corner(s: &str, nv: usize, nt: usize, nn: usize) -> Option<(usize, Option<usi
     Some((v, t, n))
 }
 
-fn fetch_avatar(username: &str) -> Result<AvatarData, String> {
+fn fetch_avatar(username: &str) -> Result<Avatar, String> {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(40))
+        .user_agent("Mozilla/5.0 (Linux; Android 13) RobloxAlternative/0.1")
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -590,6 +646,41 @@ fn fetch_avatar(username: &str) -> Result<AvatarData, String> {
         serde_json::from_str(&text).map_err(|e| format!("bad JSON ({e}): {}", snippet(&text)))?;
     let id = v["data"][0]["id"].as_u64().ok_or("notfound")?;
     info!("avatar: user id {id}");
+
+    // Try the full 3D model first; if Roblox refuses, fall back to your body colors.
+    match fetch_model(&client, id) {
+        Ok(m) => return Ok(Avatar::Model(m)),
+        Err(e) => warn!("avatar: 3D model unavailable ({e}); trying body colors"),
+    }
+    fetch_colors(&client, id).map(Avatar::Colors)
+}
+
+fn fetch_colors(client: &reqwest::blocking::Client, id: u64) -> Result<BodyColors, String> {
+    let v = get_json(client, &format!("https://avatar.roblox.com/v1/users/{id}/avatar"))?;
+    let hex = |key: &str| -> Option<[f32; 3]> {
+        let s = v["bodyColor3s"][key].as_str()?.trim_start_matches('#');
+        if s.len() != 6 {
+            return None;
+        }
+        let n = u32::from_str_radix(s, 16).ok()?;
+        Some([
+            ((n >> 16) & 255) as f32 / 255.0,
+            ((n >> 8) & 255) as f32 / 255.0,
+            (n & 255) as f32 / 255.0,
+        ])
+    };
+    let miss = || format!("no body colors in: {}", snippet(&v.to_string()));
+    Ok(BodyColors {
+        head: hex("headColor3").ok_or_else(miss)?,
+        torso: hex("torsoColor3").ok_or_else(miss)?,
+        left_arm: hex("leftArmColor3").ok_or_else(miss)?,
+        right_arm: hex("rightArmColor3").ok_or_else(miss)?,
+        left_leg: hex("leftLegColor3").ok_or_else(miss)?,
+        right_leg: hex("rightLegColor3").ok_or_else(miss)?,
+    })
+}
+
+fn fetch_model(client: &reqwest::blocking::Client, id: u64) -> Result<AvatarData, String> {
 
     // 2) ask for the 3D avatar (may take a few tries while Roblox renders it)
     let mut meta_url = None;
@@ -888,7 +979,17 @@ fn poll_avatar(
     };
     commands.remove_resource::<AvatarRx>();
     match result {
-        Ok(data) => {
+        Ok(Avatar::Colors(c)) => {
+            let Ok(player) = player.single() else { return };
+            for e in &noob {
+                commands.entity(e).despawn();
+            }
+            commands.entity(player).with_children(|p| {
+                spawn_noob_parts(p, &mut meshes, &mut materials, Some(&c))
+            });
+            info!("avatar: showing a noob in your body colors (3D model unavailable)");
+        }
+        Ok(Avatar::Model(data)) => {
             let Ok(player) = player.single() else { return };
             // swap the noob for the real avatar
             for e in &noob {
@@ -946,6 +1047,7 @@ fn spawn_noob_parts(
     p: &mut ChildSpawnerCommands,
     meshes: &mut Assets<Mesh>,
     mats: &mut Assets<StandardMaterial>,
+    colors: Option<&BodyColors>,
 ) {
     let mut part = |size: Vec3, pos: Vec3, color: Color| {
         p.spawn((
@@ -959,17 +1061,29 @@ fn spawn_noob_parts(
             Transform::from_translation(pos),
         ));
     };
+    let col = |v: [f32; 3]| Color::srgb(v[0], v[1], v[2]);
     let yellow = Color::srgb(0.96, 0.80, 0.19);
     let blue = Color::srgb(0.05, 0.41, 0.67);
     let green = Color::srgb(0.29, 0.59, 0.29);
+    let (c_head, c_torso, c_larm, c_rarm, c_lleg, c_rleg) = match colors {
+        Some(c) => (
+            col(c.head),
+            col(c.torso),
+            col(c.left_arm),
+            col(c.right_arm),
+            col(c.left_leg),
+            col(c.right_leg),
+        ),
+        None => (yellow, blue, yellow, yellow, green, green),
+    };
     let black = Color::BLACK;
     // feet are at y = -1, head top at y = +1
-    part(Vec3::new(0.4, 0.8, 0.4), Vec3::new(-0.2, -0.6, 0.0), green); // legs
-    part(Vec3::new(0.4, 0.8, 0.4), Vec3::new(0.2, -0.6, 0.0), green);
-    part(Vec3::new(0.8, 0.8, 0.4), Vec3::new(0.0, 0.2, 0.0), blue); // torso
-    part(Vec3::new(0.4, 0.8, 0.4), Vec3::new(-0.6, 0.2, 0.0), yellow); // arms
-    part(Vec3::new(0.4, 0.8, 0.4), Vec3::new(0.6, 0.2, 0.0), yellow);
-    part(Vec3::new(0.4, 0.4, 0.4), Vec3::new(0.0, 0.8, 0.0), yellow); // head
+    part(Vec3::new(0.4, 0.8, 0.4), Vec3::new(-0.2, -0.6, 0.0), c_lleg); // legs
+    part(Vec3::new(0.4, 0.8, 0.4), Vec3::new(0.2, -0.6, 0.0), c_rleg);
+    part(Vec3::new(0.8, 0.8, 0.4), Vec3::new(0.0, 0.2, 0.0), c_torso); // torso
+    part(Vec3::new(0.4, 0.8, 0.4), Vec3::new(-0.6, 0.2, 0.0), c_larm); // arms
+    part(Vec3::new(0.4, 0.8, 0.4), Vec3::new(0.6, 0.2, 0.0), c_rarm);
+    part(Vec3::new(0.4, 0.4, 0.4), Vec3::new(0.0, 0.8, 0.0), c_head); // head
     part(Vec3::new(0.05, 0.07, 0.01), Vec3::new(-0.09, 0.85, -0.205), black); // face
     part(Vec3::new(0.05, 0.07, 0.01), Vec3::new(0.09, 0.85, -0.205), black);
     part(Vec3::new(0.16, 0.025, 0.01), Vec3::new(0.0, 0.73, -0.205), black);
@@ -1069,5 +1183,29 @@ fn update_console_ui(
                 .collect();
             t.0 = lines.join("\n");
         }
+    }
+}
+
+// keep the low-res render texture the same shape as the screen
+fn fit_render_target(
+    windows: Query<&Window>,
+    target: Res<GameTarget>,
+    mut images: ResMut<Assets<Image>>,
+    mut last: Local<(u32, u32)>,
+) {
+    let Ok(w) = windows.single() else { return };
+    let (pw, ph) = (w.physical_width() as f32, w.physical_height() as f32);
+    if pw < 2.0 || ph < 2.0 {
+        return;
+    }
+    let h = ((ph * 0.5).clamp(240.0, 540.0) as u32) & !1;
+    let wd = ((h as f32 * pw / ph) as u32) & !1;
+    if (wd, h) == *last {
+        return;
+    }
+    *last = (wd, h);
+    if let Some(img) = images.get_mut(&target.0) {
+        img.resize(Extent3d { width: wd, height: h, depth_or_array_layers: 1 });
+        info!("render size set to {wd}x{h}");
     }
 }
