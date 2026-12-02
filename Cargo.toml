@@ -43,8 +43,6 @@ package = "com.example.robloxalternative"
 apk_name = "roblox-alternative"
 build_targets = ["aarch64-linux-android"]
 resources = "res"
-version_code = 2
-version_name = "0.1.1"
 
 [package.metadata.android.sdk]
 min_sdk_version = 26
