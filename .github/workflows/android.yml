@@ -1,7 +1,5 @@
 name: Build Android APK
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
 
 jobs:
@@ -15,9 +13,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install cargo-apk
         run: cargo install cargo-apk
-      - name: Build APK
-        run: cargo apk build --lib
+      - name: Decode signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+      - name: Build signed APK
+        env:
+          CARGO_APK_RELEASE_KEYSTORE: ${{ runner.temp }}/release.keystore
+          CARGO_APK_RELEASE_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: cargo apk build --lib --release
       - uses: actions/upload-artifact@v4
         with:
-          name: r-a-apk
-          path: target/debug/apk/*.apk
+          name: blockworld-apk
+          path: target/release/apk/*.apk
