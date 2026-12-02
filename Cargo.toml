@@ -40,6 +40,7 @@ opt-level = 3
 package = "com.example.robloxalternative"
 apk_name = "roblox-alternative"
 build_targets = ["aarch64-linux-android"]
+resources = "res"
 
 [package.metadata.android.sdk]
 min_sdk_version = 26
@@ -47,6 +48,10 @@ target_sdk_version = 34
 
 [package.metadata.android.application]
 label = "Roblox Alternative"
+icon = "@mipmap/ic_launcher"
+
+[package.metadata.android.application.activity]
+orientation = "landscape"
 
 [[package.metadata.android.uses_permission]]
 name = "android.permission.INTERNET"
