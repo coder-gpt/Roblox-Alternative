@@ -10,12 +10,17 @@ use bevy::render::render_asset::RenderAssetUsages;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bevy::render::settings::{InstanceFlags, RenderCreation, WgpuSettings};
 use bevy::render::RenderPlugin;
+use bevy::log::{BoxedLayer, LogPlugin};
 use bevy::render::mesh::PrimitiveTopology;
+use bevy::render::view::NoFrustumCulling;
+use bevy::window::WindowResolution;
+use tracing::Subscriber;
+use tracing_subscriber::{layer::Context, Layer};
 use std::collections::HashMap;
 use std::sync::{mpsc, Mutex};
 use std::time::Duration;
 
-const JOY_RADIUS: f32 = 60.0;
+const JOY_RADIUS: f32 = 70.0;
 const GRAVITY: f32 = 60.0;
 const JUMP_SPEED: f32 = 22.0;
 const WALK_SPEED: f32 = 16.0;
@@ -28,6 +33,58 @@ struct Player {
 }
 #[derive(Component)]
 struct MainCam;
+#[derive(Component)]
+struct NoobPart;
+#[derive(Component)]
+struct ConsolePanel;
+#[derive(Component)]
+struct ConsoleText;
+#[derive(Component)]
+struct ConsoleButton;
+#[derive(Component)]
+struct ConsoleLabel;
+
+#[derive(Resource, Default)]
+struct Hud {
+    open: bool,
+    fps: f32,
+}
+
+// ---------- in-app console (captures the game's log messages) ----------
+static LOGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn push_log(line: String) {
+    if let Ok(mut l) = LOGS.lock() {
+        l.push(line.chars().take(200).collect());
+        let n = l.len();
+        if n > 300 {
+            l.drain(0..n - 300);
+        }
+    }
+}
+
+struct MsgVisitor(String);
+impl tracing::field::Visit for MsgVisitor {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.0 = format!("{value:?}");
+        }
+    }
+}
+
+struct ConsoleLayer;
+impl<S: Subscriber> Layer<S> for ConsoleLayer {
+    fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
+        let mut v = MsgVisitor(String::new());
+        event.record(&mut v);
+        let m = event.metadata();
+        push_log(format!("[{}] {}", m.level(), v.0));
+    }
+}
+
+fn console_layer(_app: &mut App) -> Option<BoxedLayer> {
+    Some(Box::new(ConsoleLayer))
+}
 #[derive(Component)]
 struct Sky;
 #[derive(Component)]
@@ -90,15 +147,36 @@ struct TouchState {
 
 #[bevy_main]
 pub fn main() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        push_log(format!("[PANIC] {info}"));
+        prev(info);
+    }));
     App::new()
-        .add_plugins(DefaultPlugins.set(RenderPlugin {
-            // Debug/validation layers crash on many Android Vulkan drivers
-            render_creation: RenderCreation::Automatic(WgpuSettings {
-                instance_flags: InstanceFlags::empty(),
-                ..default()
-            }),
-            ..default()
-        }))
+        .add_plugins(
+            DefaultPlugins
+                .set(RenderPlugin {
+                    // Debug/validation layers crash on many Android Vulkan drivers
+                    render_creation: RenderCreation::Automatic(WgpuSettings {
+                        instance_flags: InstanceFlags::empty(),
+                        ..default()
+                    }),
+                    ..default()
+                })
+                .set(LogPlugin {
+                    custom_layer: console_layer,
+                    ..default()
+                })
+                .set(WindowPlugin {
+                    primary_window: Some(Window {
+                        // render at a lower resolution than the screen: big speed-up on phones
+                        resolution: WindowResolution::default().with_scale_factor_override(2.0),
+                        ..default()
+                    }),
+                    ..default()
+                }),
+        )
+        .init_resource::<Hud>()
         .init_resource::<MoveInput>()
         .init_resource::<Rig>()
         .init_resource::<TouchState>()
@@ -108,8 +186,11 @@ pub fn main() {
             ..default()
         })
         .insert_resource(LoginState { entering: true, text: String::new() })
-        .add_systems(Startup, (setup_world, setup_ui, setup_login))
-        .add_systems(Update, (key_buttons, update_login_text))
+        .add_systems(Startup, (setup_world, setup_ui, setup_login, setup_console))
+        .add_systems(
+            Update,
+            (key_buttons, update_login_text, fps_counter, console_button, update_console_ui),
+        )
         .add_systems(
             Update,
             (
@@ -204,13 +285,14 @@ fn setup_world(
         Transform::from_xyz(0.0, 0.1, 0.0),
     ));
 
-    // Player (placeholder capsule; swap for the avatar later)
-    commands.spawn((
-        Player { vel_y: 0.0 },
-        Mesh3d(meshes.add(Capsule3d::new(0.5, 1.0))),
-        MeshMaterial3d(materials.add(Color::srgb(0.1, 0.5, 0.9))),
-        Transform::from_xyz(0.0, 0.2 + PLAYER_HALF_HEIGHT, 0.0),
-    ));
+    // Player: a classic noob built from boxes (replaced by your avatar if it loads)
+    commands
+        .spawn((
+            Player { vel_y: 0.0 },
+            Transform::from_xyz(0.0, 0.2 + PLAYER_HALF_HEIGHT, 0.0),
+            Visibility::default(),
+        ))
+        .with_children(|p| spawn_noob_parts(p, &mut meshes, &mut materials));
 
     // Sun
     commands.spawn((
@@ -237,6 +319,7 @@ fn setup_world(
         })),
         NotShadowCaster,
         NotShadowReceiver,
+        NoFrustumCulling,
         Transform::default(),
     ));
 }
@@ -260,8 +343,8 @@ fn setup_ui(mut commands: Commands) {
         JoyKnob,
         Node {
             position_type: PositionType::Absolute,
-            width: Val::Px(56.0),
-            height: Val::Px(56.0),
+            width: Val::Px(64.0),
+            height: Val::Px(64.0),
             ..default()
         },
         BorderRadius::MAX,
@@ -276,10 +359,10 @@ fn setup_ui(mut commands: Commands) {
             Button,
             Node {
                 position_type: PositionType::Absolute,
-                right: Val::Px(40.0),
+                right: Val::Px(50.0),
                 bottom: Val::Px(40.0),
-                width: Val::Px(90.0),
-                height: Val::Px(90.0),
+                width: Val::Px(110.0),
+                height: Val::Px(110.0),
                 justify_content: JustifyContent::Center,
                 align_items: AlignItems::Center,
                 ..default()
@@ -332,7 +415,7 @@ fn touch_input(
                 st.joy = Some(t.id());
                 st.joy_center = p;
             }
-        } else if st.look.is_none() && !(p.x > w - 180.0 && p.y > h - 180.0) {
+        } else if st.look.is_none() && !(p.x > w - 200.0 && p.y > h - 200.0) && !(p.x > w - 240.0 && p.y < 90.0) {
             st.look = Some(t.id());
             st.look_last = p;
         }
@@ -349,8 +432,8 @@ fn touch_input(
             let c = st.joy_center;
             bn.left = Val::Px(c.x - JOY_RADIUS - 10.0);
             bn.top = Val::Px(c.y - JOY_RADIUS - 10.0);
-            kn.left = Val::Px(c.x + delta.x - 28.0);
-            kn.top = Val::Px(c.y + delta.y - 28.0);
+            kn.left = Val::Px(c.x + delta.x - 32.0);
+            kn.top = Val::Px(c.y + delta.y - 32.0);
             *bv = Visibility::Inherited;
             *kv = Visibility::Inherited;
         } else {
@@ -444,11 +527,22 @@ fn hash_url(hash: &str) -> String {
     format!("https://t{}.rbxcdn.com/{}", i % 8, hash)
 }
 
+fn snippet(t: &str) -> String {
+    t.chars().take(120).collect()
+}
+
 fn get_text(c: &reqwest::blocking::Client, url: &str) -> Result<String, String> {
-    c.get(url).send().and_then(|r| r.text()).map_err(|e| e.to_string())
+    let r = c.get(url).send().map_err(|e| format!("request failed: {e}"))?;
+    let st = r.status();
+    let t = r.text().map_err(|e| e.to_string())?;
+    if !st.is_success() {
+        return Err(format!("HTTP {st} from {url}: {}", snippet(&t)));
+    }
+    Ok(t)
 }
 fn get_json(c: &reqwest::blocking::Client, url: &str) -> Result<serde_json::Value, String> {
-    serde_json::from_str(&get_text(c, url)?).map_err(|e| e.to_string())
+    let t = get_text(c, url)?;
+    serde_json::from_str(&t).map_err(|e| format!("bad JSON ({e}): {}", snippet(&t)))
 }
 
 fn parse_floats<const N: usize>(it: &mut std::str::SplitWhitespace<'_>) -> Option<[f32; N]> {
@@ -480,15 +574,22 @@ fn fetch_avatar(username: &str) -> Result<AvatarData, String> {
 
     // 1) username -> user id
     let body = serde_json::json!({ "usernames": [username], "excludeBannedUsers": true });
-    let text = client
+    info!("avatar: looking up user '{username}'");
+    let resp = client
         .post("https://users.roblox.com/v1/usernames/users")
         .header("Content-Type", "application/json")
         .body(body.to_string())
         .send()
-        .and_then(|r| r.text())
-        .map_err(|e| e.to_string())?;
-    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        .map_err(|e| format!("user lookup failed: {e}"))?;
+    let st = resp.status();
+    let text = resp.text().map_err(|e| e.to_string())?;
+    if !st.is_success() {
+        return Err(format!("user lookup HTTP {st}: {}", snippet(&text)));
+    }
+    let v: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("bad JSON ({e}): {}", snippet(&text)))?;
     let id = v["data"][0]["id"].as_u64().ok_or("notfound")?;
+    info!("avatar: user id {id}");
 
     // 2) ask for the 3D avatar (may take a few tries while Roblox renders it)
     let mut meta_url = None;
@@ -498,6 +599,7 @@ fn fetch_avatar(username: &str) -> Result<AvatarData, String> {
             &format!("https://thumbnails.roblox.com/v1/users/avatar-3d?userId={id}"),
         )?;
         let item = if v["data"][0].is_object() { &v["data"][0] } else { &v };
+        info!("avatar: 3D state = {}", item["state"]);
         if item["state"].as_str() == Some("Completed") {
             if let Some(u) = item["imageUrl"].as_str() {
                 meta_url = Some(u.to_string());
@@ -525,6 +627,13 @@ fn fetch_avatar(username: &str) -> Result<AvatarData, String> {
             }
         }
     }
+
+    info!(
+        "avatar: downloaded obj {} bytes, mtl {} bytes, {} textures",
+        obj.len(),
+        mtl_text.len(),
+        textures.len()
+    );
 
     // 4) parse MTL: name -> (texture file, diffuse color)
     let mut mtl: HashMap<String, (Option<String>, [f32; 3])> = HashMap::new();
@@ -637,13 +746,16 @@ fn fetch_avatar(username: &str) -> Result<AvatarData, String> {
     if out.is_empty() {
         return Err("avatar model had no faces".into());
     }
+    info!("avatar: built {} mesh parts", out.len());
     Ok(AvatarData { parts: out })
 }
 
 fn spawn_fetch(commands: &mut Commands, username: String) {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(fetch_avatar(&username));
+        let r = std::panic::catch_unwind(|| fetch_avatar(&username))
+            .unwrap_or_else(|_| Err("avatar loader panicked".to_string()));
+        let _ = tx.send(r);
     });
     commands.insert_resource(AvatarRx(Mutex::new(rx)));
 }
@@ -761,17 +873,28 @@ fn poll_avatar(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
     player: Query<Entity, With<Player>>,
+    noob: Query<Entity, With<NoobPart>>,
 ) {
     let Some(rx) = rx else { return };
-    let Ok(result) = rx.0.lock().unwrap().try_recv() else { return };
+    let received = rx.0.lock().unwrap().try_recv();
+    let result = match received {
+        Ok(r) => r,
+        Err(mpsc::TryRecvError::Empty) => return,
+        Err(mpsc::TryRecvError::Disconnected) => {
+            warn!("avatar loader ended unexpectedly");
+            commands.remove_resource::<AvatarRx>();
+            return;
+        }
+    };
     commands.remove_resource::<AvatarRx>();
     match result {
         Ok(data) => {
             let Ok(player) = player.single() else { return };
-            // swap the placeholder capsule for the real avatar
-            commands
-                .entity(player)
-                .remove::<(Mesh3d, MeshMaterial3d<StandardMaterial>)>();
+            // swap the noob for the real avatar
+            for e in &noob {
+                commands.entity(e).despawn();
+            }
+            info!("avatar: showing your avatar");
             for part in data.parts {
                 let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
                 mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, part.positions);
@@ -813,7 +936,138 @@ fn poll_avatar(
                 state.entering = true; // unknown username: ask again
                 spawn_login(&mut commands);
             }
-            // any other error: keep playing as the blue capsule
+            // any other error: keep playing as the noob
+        }
+    }
+}
+
+// ---------- noob character ----------
+fn spawn_noob_parts(
+    p: &mut ChildSpawnerCommands,
+    meshes: &mut Assets<Mesh>,
+    mats: &mut Assets<StandardMaterial>,
+) {
+    let mut part = |size: Vec3, pos: Vec3, color: Color| {
+        p.spawn((
+            NoobPart,
+            Mesh3d(meshes.add(Cuboid::new(size.x, size.y, size.z))),
+            MeshMaterial3d(mats.add(StandardMaterial {
+                base_color: color,
+                perceptual_roughness: 0.8,
+                ..default()
+            })),
+            Transform::from_translation(pos),
+        ));
+    };
+    let yellow = Color::srgb(0.96, 0.80, 0.19);
+    let blue = Color::srgb(0.05, 0.41, 0.67);
+    let green = Color::srgb(0.29, 0.59, 0.29);
+    let black = Color::BLACK;
+    // feet are at y = -1, head top at y = +1
+    part(Vec3::new(0.4, 0.8, 0.4), Vec3::new(-0.2, -0.6, 0.0), green); // legs
+    part(Vec3::new(0.4, 0.8, 0.4), Vec3::new(0.2, -0.6, 0.0), green);
+    part(Vec3::new(0.8, 0.8, 0.4), Vec3::new(0.0, 0.2, 0.0), blue); // torso
+    part(Vec3::new(0.4, 0.8, 0.4), Vec3::new(-0.6, 0.2, 0.0), yellow); // arms
+    part(Vec3::new(0.4, 0.8, 0.4), Vec3::new(0.6, 0.2, 0.0), yellow);
+    part(Vec3::new(0.4, 0.4, 0.4), Vec3::new(0.0, 0.8, 0.0), yellow); // head
+    part(Vec3::new(0.05, 0.07, 0.01), Vec3::new(-0.09, 0.85, -0.205), black); // face
+    part(Vec3::new(0.05, 0.07, 0.01), Vec3::new(0.09, 0.85, -0.205), black);
+    part(Vec3::new(0.16, 0.025, 0.01), Vec3::new(0.0, 0.73, -0.205), black);
+}
+
+// ---------- console + fps ----------
+fn setup_console(mut commands: Commands) {
+    commands
+        .spawn((
+            ConsolePanel,
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Percent(4.0),
+                top: Val::Px(48.0),
+                width: Val::Percent(92.0),
+                height: Val::Percent(78.0),
+                padding: UiRect::all(Val::Px(10.0)),
+                overflow: Overflow::clip(),
+                ..default()
+            },
+            BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.88)),
+            GlobalZIndex(20),
+            Visibility::Hidden,
+        ))
+        .with_child((
+            ConsoleText,
+            Text::new(""),
+            TextFont { font_size: 14.0, ..default() },
+            TextColor(Color::srgb(0.8, 1.0, 0.8)),
+        ));
+    commands
+        .spawn((
+            ConsoleButton,
+            Button,
+            Node {
+                position_type: PositionType::Absolute,
+                right: Val::Px(10.0),
+                top: Val::Px(8.0),
+                padding: UiRect::axes(Val::Px(14.0), Val::Px(8.0)),
+                ..default()
+            },
+            BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.55)),
+            BorderRadius::all(Val::Px(8.0)),
+            GlobalZIndex(21),
+        ))
+        .with_child((
+            ConsoleLabel,
+            Text::new("Console"),
+            TextFont { font_size: 15.0, ..default() },
+            TextColor(Color::WHITE),
+        ));
+}
+
+fn fps_counter(time: Res<Time>, mut hud: ResMut<Hud>) {
+    let dt = time.delta_secs();
+    if dt > 0.0 {
+        hud.fps = if hud.fps == 0.0 { 1.0 / dt } else { hud.fps * 0.95 + (1.0 / dt) * 0.05 };
+    }
+}
+
+fn console_button(
+    mut hud: ResMut<Hud>,
+    button: Query<&Interaction, (Changed<Interaction>, With<ConsoleButton>)>,
+    mut panel: Query<&mut Visibility, With<ConsolePanel>>,
+) {
+    for i in &button {
+        if *i == Interaction::Pressed {
+            hud.open = !hud.open;
+            if let Ok(mut v) = panel.single_mut() {
+                *v = if hud.open { Visibility::Inherited } else { Visibility::Hidden };
+            }
+        }
+    }
+}
+
+fn update_console_ui(
+    time: Res<Time>,
+    hud: Res<Hud>,
+    mut acc: Local<f32>,
+    mut body: Query<&mut Text, (With<ConsoleText>, Without<ConsoleLabel>)>,
+    mut label: Query<&mut Text, (With<ConsoleLabel>, Without<ConsoleText>)>,
+) {
+    *acc += time.delta_secs();
+    if *acc < 0.4 {
+        return;
+    }
+    *acc = 0.0;
+    if let Ok(mut l) = label.single_mut() {
+        l.0 = format!("Console  {:.0} fps", hud.fps);
+    }
+    if hud.open {
+        if let (Ok(mut t), Ok(logs)) = (body.single_mut(), LOGS.lock()) {
+            let start = logs.len().saturating_sub(16);
+            let lines: Vec<String> = logs[start..]
+                .iter()
+                .map(|l| l.chars().take(110).collect())
+                .collect();
+            t.0 = lines.join("\n");
         }
     }
 }
