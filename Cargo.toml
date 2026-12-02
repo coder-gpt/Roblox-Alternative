@@ -37,14 +37,13 @@ opt-level = 1
 opt-level = 3
 
 [package.metadata.android]
-package = "com.example.blockworld"
-apk_name = "blockworld"
-build_targets = ["aarch64-linux-android"]
-
-[package.metadata.android]
 package = "com.example.robloxalternative"
 apk_name = "roblox-alternative"
 build_targets = ["aarch64-linux-android"]
+
+[package.metadata.android.sdk]
+min_sdk_version = 26
+target_sdk_version = 34
 
 [package.metadata.android.application]
 label = "Roblox Alternative"
