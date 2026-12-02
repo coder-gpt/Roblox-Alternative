@@ -10,7 +10,10 @@ use bevy::render::render_asset::RenderAssetUsages;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bevy::render::settings::{InstanceFlags, RenderCreation, WgpuSettings};
 use bevy::render::RenderPlugin;
+use bevy::render::mesh::PrimitiveTopology;
+use std::collections::HashMap;
 use std::sync::{mpsc, Mutex};
+use std::time::Duration;
 
 const JOY_RADIUS: f32 = 60.0;
 const GRAVITY: f32 = 60.0;
@@ -55,7 +58,18 @@ fn game_active(l: Res<LoginState>) -> bool {
 }
 
 #[derive(Resource)]
-struct AvatarRx(Mutex<mpsc::Receiver<Result<Vec<u8>, String>>>);
+struct AvatarRx(Mutex<mpsc::Receiver<Result<AvatarData, String>>>);
+
+struct Part {
+    positions: Vec<[f32; 3]>,
+    normals: Vec<[f32; 3]>,
+    uvs: Vec<[f32; 2]>,
+    texture: Option<Vec<u8>>,
+    color: [f32; 3],
+}
+struct AvatarData {
+    parts: Vec<Part>,
+}
 
 #[derive(Resource, Default)]
 struct MoveInput {
@@ -202,14 +216,14 @@ fn setup_world(
     commands.spawn((
         DirectionalLight {
             illuminance: 12_000.0,
-            shadows_enabled: true,
+            shadows_enabled: false,
             ..default()
         },
         Transform::from_xyz(40.0, 80.0, 30.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
 
     // Camera
-    commands.spawn((Camera3d::default(), MainCam, Transform::from_xyz(0.0, 6.0, 12.0)));
+    commands.spawn((Camera3d::default(), Msaa::Off, MainCam, Transform::from_xyz(0.0, 6.0, 12.0)));
 
     // Sky dome (gradient, unlit, follows the camera)
     commands.spawn((
@@ -421,9 +435,48 @@ fn sky_follow(
     }
 }
 
-// ---------- Roblox avatar (public APIs, no login needed) ----------
-fn fetch_avatar(username: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    let client = reqwest::blocking::Client::new();
+// ---------- Roblox 3D avatar (unofficial endpoints, best effort) ----------
+fn hash_url(hash: &str) -> String {
+    let mut i: u32 = 31;
+    for b in hash.bytes() {
+        i ^= b as u32;
+    }
+    format!("https://t{}.rbxcdn.com/{}", i % 8, hash)
+}
+
+fn get_text(c: &reqwest::blocking::Client, url: &str) -> Result<String, String> {
+    c.get(url).send().and_then(|r| r.text()).map_err(|e| e.to_string())
+}
+fn get_json(c: &reqwest::blocking::Client, url: &str) -> Result<serde_json::Value, String> {
+    serde_json::from_str(&get_text(c, url)?).map_err(|e| e.to_string())
+}
+
+fn parse_floats<const N: usize>(it: &mut std::str::SplitWhitespace<'_>) -> Option<[f32; N]> {
+    let mut out = [0f32; N];
+    for slot in out.iter_mut() {
+        *slot = it.next()?.parse().ok()?;
+    }
+    Some(out)
+}
+
+fn corner(s: &str, nv: usize, nt: usize, nn: usize) -> Option<(usize, Option<usize>, Option<usize>)> {
+    let fix = |t: &str, n: usize| -> Option<usize> {
+        let i: i64 = t.parse().ok()?;
+        let r = if i < 0 { n as i64 + i } else { i - 1 };
+        if r >= 0 && (r as usize) < n { Some(r as usize) } else { None }
+    };
+    let mut p = s.split('/');
+    let v = fix(p.next()?, nv)?;
+    let t = p.next().and_then(|x| fix(x, nt));
+    let n = p.next().and_then(|x| fix(x, nn));
+    Some((v, t, n))
+}
+
+fn fetch_avatar(username: &str) -> Result<AvatarData, String> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(40))
+        .build()
+        .map_err(|e| e.to_string())?;
 
     // 1) username -> user id
     let body = serde_json::json!({ "usernames": [username], "excludeBannedUsers": true });
@@ -431,27 +484,166 @@ fn fetch_avatar(username: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
         .post("https://users.roblox.com/v1/usernames/users")
         .header("Content-Type", "application/json")
         .body(body.to_string())
-        .send()?
-        .text()?;
-    let v: serde_json::Value = serde_json::from_str(&text)?;
-    let id = v["data"][0]["id"].as_u64().ok_or("username not found")?;
+        .send()
+        .and_then(|r| r.text())
+        .map_err(|e| e.to_string())?;
+    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let id = v["data"][0]["id"].as_u64().ok_or("notfound")?;
 
-    // 2) user id -> avatar image url
-    let url = format!(
-        "https://thumbnails.roblox.com/v1/users/avatar?userIds={id}&size=420x420&format=Png&isCircular=false"
-    );
-    let text = client.get(url).send()?.text()?;
-    let v: serde_json::Value = serde_json::from_str(&text)?;
-    let img_url = v["data"][0]["imageUrl"].as_str().ok_or("avatar not ready")?;
+    // 2) ask for the 3D avatar (may take a few tries while Roblox renders it)
+    let mut meta_url = None;
+    for _ in 0..15 {
+        let v = get_json(
+            &client,
+            &format!("https://thumbnails.roblox.com/v1/users/avatar-3d?userId={id}"),
+        )?;
+        let item = if v["data"][0].is_object() { &v["data"][0] } else { &v };
+        if item["state"].as_str() == Some("Completed") {
+            if let Some(u) = item["imageUrl"].as_str() {
+                meta_url = Some(u.to_string());
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    let meta = get_json(&client, &meta_url.ok_or("3D avatar not ready")?)?;
+    let obj_hash = meta["obj"].as_str().ok_or("no obj in avatar data")?;
+    let mtl_hash = meta["mtl"].as_str().ok_or("no mtl in avatar data")?;
 
-    // 3) download the PNG
-    Ok(client.get(img_url).send()?.bytes()?.to_vec())
+    // 3) download model, materials, textures
+    let obj = get_text(&client, &hash_url(obj_hash))?;
+    let mtl_text = get_text(&client, &hash_url(mtl_hash))?;
+    let mut textures: HashMap<String, Vec<u8>> = HashMap::new();
+    if let Some(list) = meta["textures"].as_array() {
+        for h in list.iter().filter_map(|x| x.as_str()) {
+            if let Ok(bytes) = client
+                .get(hash_url(h))
+                .send()
+                .and_then(|r| r.bytes())
+            {
+                textures.insert(h.to_string(), bytes.to_vec());
+            }
+        }
+    }
+
+    // 4) parse MTL: name -> (texture file, diffuse color)
+    let mut mtl: HashMap<String, (Option<String>, [f32; 3])> = HashMap::new();
+    let mut cur_m = String::new();
+    for line in mtl_text.lines() {
+        let mut it = line.split_whitespace();
+        match it.next() {
+            Some("newmtl") => {
+                cur_m = it.next().unwrap_or("").to_string();
+                mtl.insert(cur_m.clone(), (None, [0.8, 0.8, 0.8]));
+            }
+            Some("Kd") => {
+                if let (Some(c), Some(m)) = (parse_floats::<3>(&mut it), mtl.get_mut(&cur_m)) {
+                    m.1 = c;
+                }
+            }
+            Some("map_Kd") => {
+                if let (Some(f), Some(m)) = (it.last(), mtl.get_mut(&cur_m)) {
+                    m.0 = Some(f.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 5) parse OBJ into one mesh per material
+    type Raw = (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<[f32; 2]>);
+    let (mut vs, mut vts, mut vns): (Vec<[f32; 3]>, Vec<[f32; 2]>, Vec<[f32; 3]>) =
+        (vec![], vec![], vec![]);
+    let mut parts: HashMap<String, Raw> = HashMap::new();
+    let mut order: Vec<String> = vec![];
+    let mut cur = String::from("default");
+    for line in obj.lines() {
+        let mut it = line.split_whitespace();
+        match it.next() {
+            Some("v") => {
+                if let Some(f) = parse_floats::<3>(&mut it) { vs.push(f); }
+            }
+            Some("vt") => {
+                if let Some(f) = parse_floats::<2>(&mut it) { vts.push(f); }
+            }
+            Some("vn") => {
+                if let Some(f) = parse_floats::<3>(&mut it) { vns.push(f); }
+            }
+            Some("usemtl") => cur = it.next().unwrap_or("default").to_string(),
+            Some("f") => {
+                let cs: Vec<_> = it
+                    .filter_map(|c| corner(c, vs.len(), vts.len(), vns.len()))
+                    .collect();
+                if cs.len() < 3 { continue; }
+                if !parts.contains_key(&cur) {
+                    order.push(cur.clone());
+                }
+                let part = parts.entry(cur.clone()).or_default();
+                for k in 1..cs.len() - 1 {
+                    for c in [cs[0], cs[k], cs[k + 1]] {
+                        part.0.push(vs[c.0]);
+                        part.1.push(c.2.map(|i| vns[i]).unwrap_or([0.0, 1.0, 0.0]));
+                        part.2.push(
+                            c.1.map(|i| [vts[i][0], 1.0 - vts[i][1]])
+                                .unwrap_or([0.0, 0.0]),
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 6) normalise: 2 units tall, centred, feet at y = -1 (player centre is 1 above ground),
+    //    turned 180 degrees so the avatar faces the way the player walks
+    let (mut mn, mut mx) = ([f32::MAX; 3], [f32::MIN; 3]);
+    for raw in parts.values() {
+        for p in &raw.0 {
+            for k in 0..3 {
+                mn[k] = mn[k].min(p[k]);
+                mx[k] = mx[k].max(p[k]);
+            }
+        }
+    }
+    if mn[1] >= mx[1] {
+        return Err("avatar model was empty".into());
+    }
+    let scale = 2.0 / (mx[1] - mn[1]);
+    let (cx, cz) = ((mn[0] + mx[0]) * 0.5, (mn[2] + mx[2]) * 0.5);
+
+    let mut out = vec![];
+    for name in order {
+        let Some(raw) = parts.remove(&name) else { continue };
+        let positions = raw
+            .0
+            .iter()
+            .map(|p| [-(p[0] - cx) * scale, (p[1] - mn[1]) * scale - 1.0, -(p[2] - cz) * scale])
+            .collect();
+        let normals = raw.1.iter().map(|n| [-n[0], n[1], -n[2]]).collect();
+        let m = mtl.get(&name);
+        let texture = m.and_then(|m| m.0.as_ref()).and_then(|f| {
+            let base = f.rsplit('/').next().unwrap_or(f);
+            let stem = base.split('.').next().unwrap_or(base);
+            textures.get(stem).or_else(|| textures.get(base)).cloned()
+        });
+        out.push(Part {
+            positions,
+            normals,
+            uvs: raw.2,
+            texture,
+            color: m.map(|m| m.1).unwrap_or([0.8, 0.8, 0.8]),
+        });
+    }
+    if out.is_empty() {
+        return Err("avatar model had no faces".into());
+    }
+    Ok(AvatarData { parts: out })
 }
 
 fn spawn_fetch(commands: &mut Commands, username: String) {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(fetch_avatar(&username).map_err(|e| e.to_string()));
+        let _ = tx.send(fetch_avatar(&username));
     });
     commands.insert_resource(AvatarRx(Mutex::new(rx)));
 }
@@ -468,8 +660,8 @@ fn key(parent: &mut ChildSpawnerCommands, action: KeyAction, label: &str, width_
             action,
             Node {
                 width: Val::Vw(width_vw),
-                height: Val::Vw(10.0),
-                margin: UiRect::all(Val::Vw(0.5)),
+                height: Val::Vh(12.0),
+                margin: UiRect::all(Val::Px(3.0)),
                 justify_content: JustifyContent::Center,
                 align_items: AlignItems::Center,
                 ..default()
@@ -508,14 +700,14 @@ fn spawn_login(commands: &mut Commands) {
                 p.spawn(Node { flex_direction: FlexDirection::Row, ..default() })
                     .with_children(|r| {
                         for c in row.chars() {
-                            key(r, KeyAction::Char(c), &c.to_string(), 8.6);
+                            key(r, KeyAction::Char(c), &c.to_string(), 6.0);
                         }
                     });
             }
             p.spawn(Node { flex_direction: FlexDirection::Row, ..default() })
                 .with_children(|r| {
-                    key(r, KeyAction::Back, "<-", 22.0);
-                    key(r, KeyAction::Go, "GO", 30.0);
+                    key(r, KeyAction::Back, "<-", 14.0);
+                    key(r, KeyAction::Go, "GO", 20.0);
                 });
         });
 }
@@ -565,41 +757,63 @@ fn poll_avatar(
     mut commands: Commands,
     rx: Option<Res<AvatarRx>>,
     mut state: ResMut<LoginState>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
+    player: Query<Entity, With<Player>>,
 ) {
     let Some(rx) = rx else { return };
     let Ok(result) = rx.0.lock().unwrap().try_recv() else { return };
+    commands.remove_resource::<AvatarRx>();
     match result {
-        Ok(bytes) => {
-            match Image::from_buffer(
-                &bytes,
-                ImageType::Extension("png"),
-                CompressedImageFormats::NONE,
-                true,
-                ImageSampler::default(),
-                RenderAssetUsages::default(),
-            ) {
-                Ok(img) => {
-                    let handle = images.add(img);
-                    commands.spawn((
-                        Node {
-                            position_type: PositionType::Absolute,
-                            top: Val::Px(40.0),
-                            left: Val::Px(12.0),
-                            width: Val::Px(120.0),
-                            height: Val::Px(120.0),
-                            ..default()
-                        },
-                        ImageNode::new(handle),
-                    ));
+        Ok(data) => {
+            let Ok(player) = player.single() else { return };
+            // swap the placeholder capsule for the real avatar
+            commands
+                .entity(player)
+                .remove::<(Mesh3d, MeshMaterial3d<StandardMaterial>)>();
+            for part in data.parts {
+                let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
+                mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, part.positions);
+                mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, part.normals);
+                mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, part.uvs);
+                let mut mat = StandardMaterial {
+                    base_color: Color::srgb(part.color[0], part.color[1], part.color[2]),
+                    cull_mode: None,
+                    perceptual_roughness: 0.9,
+                    ..default()
+                };
+                if let Some(bytes) = part.texture {
+                    if let Ok(img) = Image::from_buffer(
+                        &bytes,
+                        ImageType::Extension("png"),
+                        CompressedImageFormats::NONE,
+                        true,
+                        ImageSampler::default(),
+                        RenderAssetUsages::default(),
+                    ) {
+                        mat.base_color_texture = Some(images.add(img));
+                        mat.base_color = Color::WHITE;
+                        mat.alpha_mode = AlphaMode::Mask(0.5);
+                    }
                 }
-                Err(e) => warn!("avatar decode failed: {e}"),
+                let child = commands
+                    .spawn((
+                        Mesh3d(meshes.add(mesh)),
+                        MeshMaterial3d(materials.add(mat)),
+                        Transform::default(),
+                    ))
+                    .id();
+                commands.entity(player).add_child(child);
             }
         }
         Err(e) => {
-            warn!("avatar fetch failed: {e}");
-            state.entering = true; // username not found / network error: ask again
-            spawn_login(&mut commands);
+            warn!("avatar load failed: {e}");
+            if e == "notfound" {
+                state.entering = true; // unknown username: ask again
+                spawn_login(&mut commands);
+            }
+            // any other error: keep playing as the blue capsule
         }
     }
 }
